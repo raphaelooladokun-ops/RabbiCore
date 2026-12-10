@@ -6,6 +6,7 @@ from __future__ import annotations
 import difflib
 import re
 import secrets
+import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
 
@@ -1124,12 +1125,22 @@ def revise_invoice(invoice_id: int, invoice_date: date, lines: list, vat_inclusi
 def update_invoice_lines(invoice_id: int, lines: list) -> None:
     """Principal-only: edit descriptions/amounts on the EXISTING line items.
     Never inserts or deletes a line — that would change job composition,
-    which stays admin-only."""
+    which stays admin-only. One statement for the whole invoice rather than
+    one UPDATE per line — a clubbed invoice's approval shouldn't cost a
+    round trip per line item."""
+    if not lines:
+        return
+    values_sql = ", ".join(["(%s::int, %s::text, %s::numeric)"] * len(lines))
+    params: list = []
     for line in lines:
-        execute(
-            "UPDATE invoice_line SET description = %s, amount = %s WHERE id = %s AND invoice_id = %s",
-            (line["description"], line["amount"], line["id"], invoice_id),
-        )
+        params += [line["id"], line["description"], line["amount"]]
+    params.append(invoice_id)
+    execute(
+        f"UPDATE invoice_line AS il SET description = v.description, amount = v.amount "
+        f"FROM (VALUES {values_sql}) AS v(id, description, amount) "
+        f"WHERE il.id = v.id AND il.invoice_id = %s",
+        tuple(params),
+    )
 
 
 def approve_invoice(invoice_id: int, approved_by: int) -> None:
@@ -1194,34 +1205,43 @@ def bulk_approve_invoices(invoice_ids: list, approved_by: int) -> tuple[list, li
     stands, which is why it's offered to a narrower set of roles (see
     BULK_INVOICE_APPROVE_ROLES) than single-invoice approval is. Returns
     (applied, skipped) — each a list of the invoice's own full row, so the
-    caller can report both what happened and why anything didn't."""
-    applied, skipped = [], []
-    for inv_id in invoice_ids:
-        inv = get_invoice(inv_id)
-        if not inv:
-            continue
-        if inv["status"] != "pending_approval":
-            skipped.append(inv)
-            continue
-        approve_invoice(inv_id, approved_by)
-        applied.append(inv)
+    caller can report both what happened and why anything didn't. One
+    SELECT and one UPDATE for the whole batch — not one of each per
+    invoice — so a 50-invoice batch costs the same two round trips a
+    5-invoice one does."""
+    invoices = query(_INVOICE_SELECT + " WHERE i.id = ANY(%s)", (list(invoice_ids),))
+    applied = [inv for inv in invoices if inv["status"] == "pending_approval"]
+    skipped = [inv for inv in invoices if inv["status"] != "pending_approval"]
+    if applied:
+        ids = [inv["id"] for inv in applied]
+        execute(
+            "UPDATE invoice SET status = 'approved', approved_by = %s, approved_at = now() WHERE id = ANY(%s)",
+            (approved_by, ids),
+        )
+        for inv in applied:
+            if inv["created_by"] and inv["created_by"] != approved_by:
+                create_notification(
+                    inv["created_by"], "invoice_approved", "invoice", inv["id"],
+                    f"Invoice {inv['invoice_code']} approved — {inv['client_name']}",
+                )
     return applied, skipped
 
 
 def bulk_mark_invoices_sent(invoice_ids: list, sent_by: int) -> tuple[list, list]:
     """Bulk version of mark_invoice_sent — same eligibility rule (approved
     or paid, and not already sent). Returns (applied, skipped) as
-    bulk_approve_invoices does."""
+    bulk_approve_invoices does. Batched the same way — one SELECT, one
+    UPDATE for the whole batch."""
+    invoices = query(_INVOICE_SELECT + " WHERE i.id = ANY(%s)", (list(invoice_ids),))
     applied, skipped = [], []
-    for inv_id in invoice_ids:
-        inv = get_invoice(inv_id)
-        if not inv:
-            continue
-        if inv["status"] not in ("approved", "paid") or inv.get("sent_at"):
+    for inv in invoices:
+        if inv["status"] in ("approved", "paid") and not inv.get("sent_at"):
+            applied.append(inv)
+        else:
             skipped.append(inv)
-            continue
-        mark_invoice_sent(inv_id, sent_by)
-        applied.append(inv)
+    if applied:
+        ids = [inv["id"] for inv in applied]
+        execute("UPDATE invoice SET sent_at = now(), sent_by = %s WHERE id = ANY(%s)", (sent_by, ids))
     return applied, skipped
 
 
@@ -1230,21 +1250,22 @@ def bulk_mark_invoices_paid(invoice_ids: list, payment_reference: str, payment_d
     the whole batch (a single bank transfer or payment run covering several
     invoices at once), same eligibility rule per invoice (must currently be
     'approved') and the same required-fields check as the single action.
-    Returns (applied, skipped) as bulk_approve_invoices does."""
+    Returns (applied, skipped) as bulk_approve_invoices does. Batched the
+    same way — one SELECT, one UPDATE for the whole batch."""
     if not payment_reference or not payment_reference.strip():
         raise InvoicePaymentError("A payment reference is required to mark an invoice paid.")
     if not payment_date:
         raise InvoicePaymentError("A payment date is required to mark an invoice paid.")
-    applied, skipped = [], []
-    for inv_id in invoice_ids:
-        inv = get_invoice(inv_id)
-        if not inv:
-            continue
-        if inv["status"] != "approved":
-            skipped.append(inv)
-            continue
-        mark_invoice_paid(inv_id, payment_reference, payment_date)
-        applied.append(inv)
+    invoices = query(_INVOICE_SELECT + " WHERE i.id = ANY(%s)", (list(invoice_ids),))
+    applied = [inv for inv in invoices if inv["status"] == "approved"]
+    skipped = [inv for inv in invoices if inv["status"] != "approved"]
+    if applied:
+        ids = [inv["id"] for inv in applied]
+        execute(
+            "UPDATE invoice SET status = 'paid', paid_at = now(), payment_reference = %s, payment_date = %s "
+            "WHERE id = ANY(%s)",
+            (payment_reference.strip(), payment_date, ids),
+        )
     return applied, skipped
 
 
@@ -1985,9 +2006,31 @@ def unassign_module_specialist(category: str, staff_id: int) -> None:
 # mechanism itself has no CIT-specific knowledge, so State's own recurring
 # filings reuse it unchanged once their catalogue rows set the same flag.
 # ---------------------------------------------------------------------------
+_recurring_frequency_cache: dict[str, str] = {}
+_recurring_frequency_cache_at: float = 0.0
+_RECURRING_FREQUENCY_CACHE_TTL = 300  # seconds — service_catalogue changes rarely
+
+
+def _recurring_frequency_map() -> dict[str, str]:
+    """is_recurring_service is called once per job by job_needs_billing's
+    callers (Billing's Ready-to-invoice, Overview's Done-unbilled KPI and
+    worklist, the risk badge) — a per-call query there turns a single page
+    load into one DB round trip per job. Cached in-process instead: there
+    are only a handful of distinct service codes, so one query every few
+    minutes covers every caller."""
+    global _recurring_frequency_cache, _recurring_frequency_cache_at
+    now = time.monotonic()
+    if now - _recurring_frequency_cache_at > _RECURRING_FREQUENCY_CACHE_TTL:
+        _recurring_frequency_cache = {
+            r["code"]: r["recurring_frequency"]
+            for r in query("SELECT code, recurring_frequency FROM service_catalogue WHERE recurring_frequency IS NOT NULL")
+        }
+        _recurring_frequency_cache_at = now
+    return _recurring_frequency_cache
+
+
 def is_recurring_service(service_code: str) -> str | None:
-    row = query_one("SELECT recurring_frequency FROM service_catalogue WHERE code = %s", (service_code,))
-    return row["recurring_frequency"] if row else None
+    return _recurring_frequency_map().get(service_code)
 
 
 def is_recurring_job_pending(job: dict) -> bool:

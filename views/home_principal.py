@@ -142,9 +142,10 @@ def _pending_invoice_queue() -> None:
         return
     st.markdown(f"#### 🧾 Invoices awaiting approval — {len(pending)} pending")
     st.caption("Oldest first. Open one to review the line items and approve or reject it.")
+    totals = models.invoice_totals([inv["id"] for inv in pending])
     for inv in pending:
         age = models.format_duration(inv["created_at"], tz.now_utc())
-        total = models.invoice_total(inv["id"])
+        total = totals.get(inv["id"], 0.0)
         with st.container(border=True):
             st.markdown(f'<span class="rc-badge rc-badge-amber">waiting {age}</span>', unsafe_allow_html=True)
             if st.button(

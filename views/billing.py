@@ -212,10 +212,11 @@ def _invoices_list(user: dict) -> None:
         st.caption("No invoices yet.")
         return
 
+    totals = models.invoice_totals([inv["id"] for inv in invoices])
     for inv in invoices:
         with st.container(border=True):
             status_label = humanize(inv["status"], INVOICE_STATUS_LABELS)
-            total = models.invoice_total(inv["id"])
+            total = totals.get(inv["id"], 0.0)
             if st.button(
                 f"{inv['invoice_code']} — {titlecase_name(inv['client_name'])} · {status_label} · ₦{total:,.2f}",
                 key=f"openinv_{inv['id']}", type="tertiary",
