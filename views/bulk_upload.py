@@ -1,8 +1,9 @@
-"""Bulk job upload — super_admin only. Upload a CSV export of legacy/
-external job records and create them all in one action. Always previews
-first: counts, new clients, and any row whose service or owner didn't
-match cleanly — nothing is ever silently imported. See core/bulk_import.py
-for the column mapping and matching rules."""
+"""Bulk job upload — admin/super_admin. Upload a CSV or Excel export of
+legacy/external job records and create them all in one action. Always
+previews first: counts, new clients, and any row whose service or owner
+didn't match cleanly — nothing is ever silently imported. See
+core/bulk_import.py for the column mapping, matching rules, and the
+downloadable Excel template."""
 
 from __future__ import annotations
 
@@ -35,9 +36,18 @@ def render(user: dict) -> None:
         "Every imported job is created as **New** — the Status column is kept as context in the job's "
         "internal notes, never applied as the job's actual status."
     )
+    st.download_button(
+        "Download Excel template",
+        data=bulk_import.build_template_xlsx(),
+        file_name="job_register_template.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key="bulk_upload_template_download",
+        help="Has the right columns, example rows, and a live dropdown of real services/staff for "
+        "Service/Task and Owner/Source — fill it in and upload the same file.",
+    )
 
     epoch = st.session_state.get(_EPOCH_KEY, 0)
-    uploaded = st.file_uploader("CSV file", type=["csv"], key=f"bulk_upload_file_{epoch}")
+    uploaded = st.file_uploader("CSV or Excel file", type=["csv", "xlsx"], key=f"bulk_upload_file_{epoch}")
     if uploaded is not None and st.session_state.get(_FILENAME_KEY) != uploaded.name:
         _load_preview(uploaded)
 
@@ -48,7 +58,7 @@ def render(user: dict) -> None:
 
 def _load_preview(uploaded) -> None:
     try:
-        rows = bulk_import.parse_csv(uploaded.getvalue())
+        rows = bulk_import.parse_upload(uploaded.name, uploaded.getvalue())
     except bulk_import.BulkImportError as e:
         st.error(str(e))
         st.session_state.pop(_PREVIEW_KEY, None)

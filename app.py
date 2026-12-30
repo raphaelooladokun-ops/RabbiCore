@@ -126,6 +126,7 @@ NAV = {
         ("Users", users.render),
         ("Compliance", compliance_tracker.render),
         ("File Register", file_register.render),
+        ("Bulk Upload", bulk_upload.render),
     ],
     ROLE_SPECIALIST: [
         ("My Queue", home_specialist.render),
