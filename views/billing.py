@@ -1,8 +1,11 @@
-"""Billing: the invoice ledger. Every invoice is clickable — that opens the
-actual document, where it gets approved, rejected, or revised. Admin also
-sees a ready-to-invoice register here: every done, unbilled job across every
-client, each with its own Create-invoice button (the other entry point is
-that same button on a job's own detail page)."""
+"""Billing, split into three tabs so each task starts on exactly what it
+needs instead of one long scroll: Create invoice (every unbilled job,
+searchable, each with its own Create-invoice button — the other entry
+point is that same button on a job's own detail page), Approve (the
+invoice ledger, defaulting to what's actually awaiting approval), and
+Admin (the infrequent recurring-exclude review and the delete-all-test-
+data control). A role that only has one of these tabs skips the tab
+chrome entirely."""
 
 from __future__ import annotations
 
@@ -30,7 +33,7 @@ _ROW_WIDTHS = [1.1, 1.6, 2.2, 1.2, 1.1, 1.3]
 # Bulk selection/actions are offered only to roles that can run at least one
 # bulk action — the union of BULK_INVOICE_APPROVE_ROLES and
 # BULK_INVOICE_PAID_SENT_ROLES. Everyone else (principal/manager) keeps the
-# plain, unchanged invoice list.
+# plain, checkbox-free invoice list.
 _BULK_CAPABLE_ROLES = tuple(set(BULK_INVOICE_APPROVE_ROLES) | set(BULK_INVOICE_PAID_SENT_ROLES))
 
 _ACTION_VERB = {"approve": "Approve", "paid": "Mark as paid", "sent": "Mark as sent to client"}
@@ -40,34 +43,51 @@ _ACTION_VERB_PAST = {"approve": "approved", "paid": "marked paid", "sent": "mark
 def render(user: dict) -> None:
     ui.page_header("Billing", _subtitle(user["role"]))
 
+    tabs_spec = []
     if user["role"] in (ROLE_ADMIN, ROLE_MANAGER, ROLE_SUPER_ADMIN):
-        _ready_to_invoice()
-        st.divider()
-
+        tabs_spec.append(("Create invoice", _ready_to_invoice))
+    tabs_spec.append(("Approve", lambda: _approve_tab(user)))
     if user["role"] in (ROLE_ADMIN, ROLE_SUPER_ADMIN):
-        _billing_exempt_control(user)
-        st.divider()
+        tabs_spec.append(("Admin", lambda: _admin_tab(user)))
 
-    _invoices_list(user)
+    if len(tabs_spec) == 1:
+        tabs_spec[0][1]()
+        return
 
-    if user["role"] == ROLE_SUPER_ADMIN:
-        st.divider()
-        _delete_all_invoices_control()
+    for tab, (_, fn) in zip(st.tabs([label for label, _ in tabs_spec]), tabs_spec):
+        with tab:
+            fn()
 
 
 def _subtitle(role: str) -> str:
     if role in (ROLE_ADMIN, ROLE_MANAGER, ROLE_SUPER_ADMIN):
-        return "Every unbilled job — invoice it as soon as it's logged."
-    return "Every invoice — open one pending your approval to review it as a document."
+        return "Create invoices, approve what's pending, and the odd admin task."
+    return "Open an invoice pending your approval to review it as a document."
 
 
 def _ready_to_invoice() -> None:
-    st.markdown("#### Ready to invoice")
     jobs = models.list_unbilled_jobs()
     if not jobs:
         st.caption("Nothing unbilled right now.")
         return
 
+    search = st.text_input(
+        "Search", key="ready_search", placeholder="Search by job, client, or title…",
+        label_visibility="collapsed",
+    )
+    if search.strip():
+        needle = search.strip().lower()
+        jobs = [
+            j for j in jobs
+            if needle in (j["job_id"] or "").lower()
+            or needle in (j["client_name"] or "").lower()
+            or needle in (j["title"] or "").lower()
+        ]
+        if not jobs:
+            st.caption("No unbilled jobs match that search.")
+            return
+
+    st.caption(f"{len(jobs)} unbilled job(s).")
     header = st.columns(_ROW_WIDTHS)
     for col, label in zip(header, ["Job ID", "Client", "What", "Owner", "Status", ""]):
         col.markdown(f"**{label}**")
@@ -90,7 +110,7 @@ def _ready_to_invoice() -> None:
 # ---------------------------------------------------------------------------
 # Done, recurring, never invoiced — an old-style single-client job on a
 # recurring service that was never folded into a clubbed checklist. It'll
-# sit on "Ready to invoice" forever (recurring services are prepaid, never
+# sit on "Create invoice" forever (recurring services are prepaid, never
 # actually invoiced) unless an ops coordinator reviews and bulk-excludes it.
 # A clubbed parent job never appears here — it's already fully excluded
 # from every unbilled view on its own, and it's managed from its own
@@ -101,6 +121,7 @@ def _billing_exempt_control(user: dict) -> None:
 
     jobs = models.list_billing_exempt_candidates()
     if not jobs:
+        st.caption("Nothing to review here right now.")
         return
 
     st.markdown("#### Done, recurring — no invoice needed")
@@ -201,51 +222,54 @@ def _render_billing_exempt_result() -> None:
     st.write("")
 
 
-def _invoices_list(user: dict) -> None:
-    st.markdown("#### All invoices")
-    if user["role"] in _BULK_CAPABLE_ROLES:
-        _bulk_invoices_list(user)
-        return
+def _admin_tab(user: dict) -> None:
+    _billing_exempt_control(user)
+    if user["role"] == ROLE_SUPER_ADMIN:
+        st.divider()
+        _delete_all_invoices_control()
 
-    invoices = models.list_invoices()
-    if not invoices:
-        st.caption("No invoices yet.")
-        return
 
-    totals = models.invoice_totals([inv["id"] for inv in invoices])
-    for inv in invoices:
-        with st.container(border=True):
-            status_label = humanize(inv["status"], INVOICE_STATUS_LABELS)
-            total = totals.get(inv["id"], 0.0)
-            if st.button(
-                f"{inv['invoice_code']} — {titlecase_name(inv['client_name'])} · {status_label} · ₦{total:,.2f}",
-                key=f"openinv_{inv['id']}", type="tertiary",
-            ):
-                ui.go_to_invoice(inv["id"])
+def _render_invoice_row(inv: dict, totals: dict, checkbox_key: str | None) -> None:
+    with st.container(border=True):
+        if checkbox_key:
+            c0, body = st.columns([0.05, 0.95])
+            c0.checkbox("", key=checkbox_key, label_visibility="collapsed")
+        else:
+            body = st
 
-            trail = f"Submitted by {titlecase_name(inv['created_by_name']) or '—'}"
-            if inv["approved_by_name"]:
-                trail += f" · Approved by {titlecase_name(inv['approved_by_name'])}"
-            elif inv["status"] == "rejected":
-                trail += f" · Rejected by {titlecase_name(inv['rejected_by_name']) or '—'}"
-            st.caption(trail)
+        status_label = humanize(inv["status"], INVOICE_STATUS_LABELS)
+        total = totals.get(inv["id"], 0.0)
+        if body.button(
+            f"{inv['invoice_code']} — {titlecase_name(inv['client_name'])} · {status_label} · ₦{total:,.2f}",
+            key=f"invrow_open_{inv['id']}", type="tertiary",
+        ):
+            ui.go_to_invoice(inv["id"])
+
+        trail = f"Submitted by {titlecase_name(inv['created_by_name']) or '—'}"
+        if inv["approved_by_name"]:
+            trail += f" · Approved by {titlecase_name(inv['approved_by_name'])}"
+        elif inv["status"] == "rejected":
+            trail += f" · Rejected by {titlecase_name(inv['rejected_by_name']) or '—'}"
+        body.caption(trail)
 
 
 # ---------------------------------------------------------------------------
-# Bulk-capable invoice list — admin/super_admin only (see
-# _BULK_CAPABLE_ROLES). A status filter (so "select all" can mean "all
-# filtered"), a per-invoice checkbox, and whichever bulk actions this
-# user's role is allowed to run (hidden otherwise). Every bulk action is
-# the SAME per-invoice rule as its single-invoice counterpart, just applied
-# to a batch — see bulk_approve_invoices/bulk_mark_invoices_sent/
+# One invoice ledger for every role, defaulting to "Pending approval" since
+# that's the actionable case — a status filter (so "select all" can mean
+# "all filtered"), and, only for roles that can run at least one bulk action
+# (_BULK_CAPABLE_ROLES), a per-invoice checkbox and bulk action bar. Every
+# bulk action is the SAME per-invoice rule as its single-invoice counterpart,
+# just applied to a batch — see bulk_approve_invoices/bulk_mark_invoices_sent/
 # bulk_mark_invoices_paid in core/models.py.
 # ---------------------------------------------------------------------------
-def _bulk_invoices_list(user: dict) -> None:
-    _render_result_banner()
+def _approve_tab(user: dict) -> None:
+    bulk_capable = user["role"] in _BULK_CAPABLE_ROLES
+    if bulk_capable:
+        _render_result_banner()
 
     status_options = ["All statuses"] + list(INVOICE_STATUS_LABELS.values())
     label_to_status = {v: k for k, v in INVOICE_STATUS_LABELS.items()}
-    status_default = ui.restore_filter("binv_f_status", "All statuses")
+    status_default = ui.restore_filter("binv_f_status", "Pending approval")
     status_choice = st.selectbox(
         "Status", options=status_options,
         index=status_options.index(status_default) if status_default in status_options else 0,
@@ -261,39 +285,24 @@ def _bulk_invoices_list(user: dict) -> None:
 
     totals = models.invoice_totals([inv["id"] for inv in invoices])
 
-    select_key = "binv_selectall"
-    prev_key = "binv_selectall_prev"
-    select_all = st.checkbox(f"Select all ({len(invoices)} filtered)", key=select_key)
-    if st.session_state.get(prev_key) != select_all:
-        for inv in invoices:
-            st.session_state[f"binv_sel_{inv['id']}"] = select_all
-        st.session_state[prev_key] = select_all
-        st.rerun()
+    if bulk_capable:
+        select_key = "binv_selectall"
+        prev_key = "binv_selectall_prev"
+        select_all = st.checkbox(f"Select all ({len(invoices)} filtered)", key=select_key)
+        if st.session_state.get(prev_key) != select_all:
+            for inv in invoices:
+                st.session_state[f"binv_sel_{inv['id']}"] = select_all
+            st.session_state[prev_key] = select_all
+            st.rerun()
 
     for inv in invoices:
-        with st.container(border=True):
-            c0, c1 = st.columns([0.05, 0.95])
-            c0.checkbox("", key=f"binv_sel_{inv['id']}", label_visibility="collapsed")
-            with c1:
-                status_label = humanize(inv["status"], INVOICE_STATUS_LABELS)
-                total = totals.get(inv["id"], 0.0)
-                if st.button(
-                    f"{inv['invoice_code']} — {titlecase_name(inv['client_name'])} · {status_label} · ₦{total:,.2f}",
-                    key=f"binv_open_{inv['id']}", type="tertiary",
-                ):
-                    ui.go_to_invoice(inv["id"])
+        _render_invoice_row(inv, totals, f"binv_sel_{inv['id']}" if bulk_capable else None)
 
-                trail = f"Submitted by {titlecase_name(inv['created_by_name']) or '—'}"
-                if inv["approved_by_name"]:
-                    trail += f" · Approved by {titlecase_name(inv['approved_by_name'])}"
-                elif inv["status"] == "rejected":
-                    trail += f" · Rejected by {titlecase_name(inv['rejected_by_name']) or '—'}"
-                st.caption(trail)
-
-    selected_ids = [inv["id"] for inv in invoices if st.session_state.get(f"binv_sel_{inv['id']}")]
-    if selected_ids:
-        by_id = {inv["id"]: inv for inv in invoices}
-        _bulk_actions_bar([by_id[i] for i in selected_ids], totals, user)
+    if bulk_capable:
+        selected_ids = [inv["id"] for inv in invoices if st.session_state.get(f"binv_sel_{inv['id']}")]
+        if selected_ids:
+            by_id = {inv["id"]: inv for inv in invoices}
+            _bulk_actions_bar([by_id[i] for i in selected_ids], totals, user)
 
 
 def _bulk_actions_bar(selected: list, totals: dict, user: dict) -> None:
