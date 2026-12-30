@@ -2,10 +2,12 @@
 has it, and the full check-out/return history — plus the client folder
 catalogue, the master list of what folders/files physically exist per
 client (independent of any movement). file_room_admin is the only role
-that logs a check-out — EC, manager, admin and super_admin see the same
+that logs a check-out — EC, manager and super_admin see the same
 dashboard read-only (models.can_write_file_register). The folder
-catalogue itself is writable by file_room_admin and super_admin
-(models.can_write_client_folders), single entries or bulk via CSV."""
+catalogue itself is writable by admin, file_room_admin and super_admin
+(models.can_write_client_folders), single entries or bulk via a CSV or
+Excel upload (core.folder_import — Excel's own downloadable template
+keeps a filled-in upload uniform)."""
 
 from __future__ import annotations
 
@@ -277,9 +279,18 @@ def _bulk_folder_upload(user: dict) -> None:
             "— only Client and Folder/File Name are required; leave the rest out entirely if you don't track "
             "them. One row per folder — a client with several folders repeats across several rows."
         )
+        st.download_button(
+            "Download Excel template",
+            data=folder_import.build_template_xlsx(),
+            file_name="folder_register_template.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="folder_template_download",
+            help="Has the right columns, example rows, and a dropdown for Category/Status — "
+            "fill it in and upload the same file.",
+        )
 
         epoch = st.session_state.get(_FOLDER_EPOCH_KEY, 0)
-        uploaded = st.file_uploader("CSV file", type=["csv"], key=f"folder_upload_file_{epoch}")
+        uploaded = st.file_uploader("CSV or Excel file", type=["csv", "xlsx"], key=f"folder_upload_file_{epoch}")
         if uploaded is not None and st.session_state.get(_FOLDER_FILENAME_KEY) != uploaded.name:
             _load_folder_preview(uploaded)
 
@@ -290,7 +301,7 @@ def _bulk_folder_upload(user: dict) -> None:
 
 def _load_folder_preview(uploaded) -> None:
     try:
-        rows = folder_import.parse_csv(uploaded.getvalue())
+        rows = folder_import.parse_upload(uploaded.name, uploaded.getvalue())
     except folder_import.FolderImportError as e:
         st.error(str(e))
         st.session_state.pop(_FOLDER_PREVIEW_KEY, None)

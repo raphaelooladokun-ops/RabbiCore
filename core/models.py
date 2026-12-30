@@ -2963,7 +2963,7 @@ _CLIENT_FOLDER_SELECT = (
 
 
 def can_write_client_folders(user: dict) -> bool:
-    return user["role"] in (ROLE_FILE_ROOM_ADMIN, ROLE_SUPER_ADMIN)
+    return user["role"] in (ROLE_ADMIN, ROLE_FILE_ROOM_ADMIN, ROLE_SUPER_ADMIN)
 
 
 def create_client_folder(
