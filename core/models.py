@@ -2139,6 +2139,44 @@ def bulk_exclude_jobs_from_billing(job_ids: list, actor_id: int) -> tuple[list, 
     return applied, skipped
 
 
+def can_mark_billing_exempt(user: dict) -> bool:
+    return user["role"] in (ROLE_ADMIN, ROLE_SUPER_ADMIN)
+
+
+def mark_job_billing_exempt(job_pk: int, reason: str, actor_id: int) -> dict:
+    """General, single-job version of bulk_exclude_jobs_from_billing — for
+    work that will never be invoiced for a reason other than "old-style
+    recurring, already prepaid" (the one the bulk action covers), most
+    commonly a job done for a sister company. Unlike the bulk action, this
+    isn't restricted to done/closed or to a recurring service — any
+    not-yet-invoiced, not-dismissed job qualifies, since sister-company
+    work can be any service at any stage. A reason is always required and
+    stored on the job (billing_exempt_reason) — "Sister company" or a
+    typed-in explanation — so the record says why, not just who/when.
+    Excluding a job only takes it off the unbilled worklists (see
+    job_needs_billing); its own "Create invoice" button, and the job
+    picker on Create Invoice for its client, keep working exactly as
+    before — it can still be added to a real invoice later if that ever
+    turns out to be wrong."""
+    if not reason or not reason.strip():
+        raise JobRuleError("A reason is required to exclude a job from billing.")
+    job = get_job(job_pk)
+    if not job:
+        raise JobRuleError("Job not found.")
+    if job["invoice_id"] is not None:
+        raise JobRuleError("This job is already on an invoice.")
+    if job["status"] == STATUS_DISMISSED:
+        raise JobRuleError("A dismissed job doesn't need to be excluded from billing.")
+    if job.get("billing_exempt"):
+        raise JobRuleError("This job is already excluded from billing.")
+    execute(
+        "UPDATE job SET billing_exempt = TRUE, billing_exempt_at = now(), billing_exempt_by = %s, "
+        "billing_exempt_reason = %s WHERE id = %s",
+        (actor_id, reason.strip(), job_pk),
+    )
+    return get_job(job_pk)
+
+
 def _recurring_period_anchor(d: date, frequency: str) -> date:
     """Normalises a due date down to the first day of its period (month for
     monthly, year for yearly) — the key every client due in the same

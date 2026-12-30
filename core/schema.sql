@@ -253,10 +253,14 @@ ALTER TABLE job ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ;
 -- reviewed in bulk from Billing and excluded from every "done, unbilled"
 -- view the same way a clubbed job already is. Deliberate and audited
 -- (who/when), never a silent blanket filter on every recurring-service
--- job — see models.job_needs_billing.
+-- job — see models.job_needs_billing. The same flag also covers the
+-- general single-job case (most commonly work done for a sister company
+-- that's never invoiced) via models.mark_job_billing_exempt —
+-- billing_exempt_reason is what tells the two apart on read.
 ALTER TABLE job ADD COLUMN IF NOT EXISTS billing_exempt BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE job ADD COLUMN IF NOT EXISTS billing_exempt_at TIMESTAMPTZ;
 ALTER TABLE job ADD COLUMN IF NOT EXISTS billing_exempt_by INTEGER REFERENCES staff(id);
+ALTER TABLE job ADD COLUMN IF NOT EXISTS billing_exempt_reason TEXT;
 
 -- One-time backfill for jobs that already existed before this feature —
 -- status_changed_at is the best available approximation for rows with no

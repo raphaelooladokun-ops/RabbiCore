@@ -949,8 +949,10 @@ def _invoice_section(job: dict, user: dict) -> None:
     else:
         if job.get("billing_exempt"):
             st.caption(
-                f"Excluded from billing — marked by {titlecase_name(job.get('billing_exempt_by_name')) or '—'} "
-                f"on {job['billing_exempt_at'].strftime('%d %b %Y')}. No invoice needed."
+                f"Excluded from billing — {job.get('billing_exempt_reason') or 'no reason given'} — marked by "
+                f"{titlecase_name(job.get('billing_exempt_by_name')) or '—'} on "
+                f"{job['billing_exempt_at'].strftime('%d %b %Y')}. Won't show as unbilled anywhere in the "
+                "app, but the Create invoice button below still works if that ever needs to change."
             )
         else:
             st.caption("Not yet invoiced.")
@@ -960,6 +962,11 @@ def _invoice_section(job: dict, user: dict) -> None:
                 st.session_state["invoice_seed_client"] = None
                 st.session_state["invoice_revise_id"] = None
                 ui.go_to_create_invoice()
+        if (
+            not job.get("billing_exempt") and job["status"] != STATUS_DISMISSED
+            and models.can_mark_billing_exempt(user)
+        ):
+            _billing_exempt_control(job, user)
 
     invoice_closable_roles = (ROLE_ADMIN, ROLE_MANAGER, ROLE_PRINCIPAL, ROLE_SUPER_ADMIN)
     if user["role"] in invoice_closable_roles and job["status"] == STATUS_DONE and job["invoice_id"]:
@@ -975,6 +982,39 @@ def _invoice_section(job: dict, user: dict) -> None:
                     if job["category"] == "cit":
                         cit.sync_tcc_gate(actor_id=user["id"])
                     st.toast("Job closed.", icon="✅")
+                    st.rerun()
+
+
+def _billing_exempt_control(job: dict, user: dict) -> None:
+    """Admin/super_admin: mark a single not-yet-invoiced job as never going
+    to be invoiced — most commonly work done for a sister company — with a
+    required reason. See models.mark_job_billing_exempt."""
+    with st.expander("Exclude from billing"):
+        st.caption(
+            "For work that will never be invoiced — most commonly a job done for a sister company. "
+            "It'll stop counting as unbilled anywhere in the app; the Create invoice button above "
+            "still works later if that ever turns out to be wrong."
+        )
+        reason_choice = st.selectbox(
+            "Reason", options=["Sister company", "Other"], key=f"jd_billexempt_reason_{job['id']}",
+        )
+        custom_reason = ""
+        if reason_choice == "Other":
+            custom_reason = st.text_input(
+                "Reason *", key=f"jd_billexempt_custom_{job['id']}",
+                placeholder="e.g. Pro bono for a board member",
+            )
+        if st.button("Exclude from billing", key=f"jd_billexempt_submit_{job['id']}"):
+            if reason_choice == "Other" and not custom_reason.strip():
+                st.error("Enter a reason.")
+            else:
+                reason = custom_reason.strip() if reason_choice == "Other" else reason_choice
+                try:
+                    models.mark_job_billing_exempt(job["id"], reason, user["id"])
+                except models.JobRuleError as e:
+                    st.error(str(e))
+                else:
+                    st.toast("Excluded from billing.", icon="✅")
                     st.rerun()
 
 

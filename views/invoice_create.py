@@ -75,9 +75,10 @@ def _builder(user: dict, client: dict, preselect_job_id: int | None = None, invo
     selected = {}
     for j in jobs:
         default_checked = (j["id"] in existing_by_job) or (j["id"] == preselect_job_id)
-        checked = st.checkbox(
-            f"{ui.short_job_id(j['job_id'])} — {j['title']}", value=default_checked, key=f"invsel_{j['id']}"
-        )
+        label = f"{ui.short_job_id(j['job_id'])} — {j['title']}"
+        if j.get("billing_exempt"):
+            label += f"  ⚠️ normally excluded from billing ({j.get('billing_exempt_reason') or 'no reason given'})"
+        checked = st.checkbox(label, value=default_checked, key=f"invsel_{j['id']}")
         if checked:
             selected[j["id"]] = j
 
